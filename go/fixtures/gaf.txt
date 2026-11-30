@@ -1,0 +1,9 @@
+dictyBase	DDB_G0267640	gtaE		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000801139	F	GATA zinc finger domain-containing protein 5		gene	taxon:44689	20150814	GO_Central		
+dictyBase	DDB_G0278241	tcea1		GO:0001012	GO_REF:0000024	ISS	UniProtKB:P07273	F	RNA polymerase II elongation factor	TFIIS	gene	taxon:44689	20150113	dictyBase		
+dictyBase	DDB_G0280547	comH		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000801139	F	GATA zinc finger domain-containing protein 2	gtaB	gene	taxon:44689	20150814	GO_Central		
+dictyBase	DDB_G0280639	gtaT		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000801139	F	GATA zinc finger domain-containing protein 20		gene	taxon:44689	20150814	GO_Central		
+dictyBase	DDB_G0281661	gtaI		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000801139	F	GATA zinc finger domain-containing protein 9		gene	taxon:44689	20150814	GO_Central		
+dictyBase	DDB_G0286839	gtaW		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000801139	F	GATA zinc finger domain-containing protein 23		gene	taxon:44689	20150814	GO_Central		
+dictyBase	DDB_G0286843	gtaQ		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000801139	F	GATA zinc finger domain-containing protein 17		gene	taxon:44689	20150814	GO_Central		
+dictyBase	DDB_G0287869	DDB_G0287869		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000270822	F			gene	taxon:44689	20141210	GO_Central		
+dictyBase	DDB_G0293590	DDB_G0293590		GO:0000977	GO_REF:0000033	IBA	PANTHER:PTN000270822	F	NF-X1-type zinc finger-containing protein		gene	taxon:44689	20141210	GO_Central		
