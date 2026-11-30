@@ -1,9 +1,10 @@
 """AWS Lambda handler for dictyExpress GO enrichment.
 
 Replaces the interactive `goenrichment` Resolwe process with a direct endpoint.
-Runs the upstream gotea engine (compiled C++ `processor`, bundled in the zip) —
-with one improvement: the p-value is the standard upper-tail hypergeometric
-P(X >= matched) rather than gotea's single-point PMF (see gotea/processor.cpp).
+Runs the upstream gotea engine (compiled C++ `processor`, bundled in the zip),
+changed to report the upper-tail hypergeometric P(X >= matched) instead of
+gotea's single-point PMF, plus a top-level `fdr` map of Benjamini-Hochberg
+adjusted values (see gotea/processor.cpp and test_processor.py).
 
 Per (gaf source, species) we precompute the gotea `obo_obj` + `gaf_obj` binary
 artifacts (build_objs.py) and store them in S3. On a request we:

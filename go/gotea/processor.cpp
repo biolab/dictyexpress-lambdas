@@ -60,11 +60,24 @@ static vector<struct int_term_t*> roots;
 float_type *logs;
 int nlogs;
 
-static inline float_type hypergeometric(int k, int n, int K, int N)
+static inline float_type hypergeometric_pmf(int k, int n, int K, int N)
 {
 	return exp((logs[K] + logs[N-K] + logs[n] + logs[N-n]) -
 		(logs[k] + logs[K-k] + logs[n-k] + logs[N-K-n+k] + logs[N]));
 }
+
+/* upper tail P(X >= k): k of n query genes in a term of K among N genes */
+static inline float_type hypergeometric(int k, int n, int K, int N)
+{
+	if (k<=0) { return 1; }
+	float_type sum=0;
+	const int hi=n<K?n:K;
+	for (int i=k;i<=hi;i++) { sum+=hypergeometric_pmf(i,n,K,N); }
+	return sum<1?sum:1;
+}
+
+/* Benjamini-Hochberg adjusted p-values over the terms with at least one query gene */
+static std::vector<float_type> fdr;
 
 static inline float_type score(int matched_genes, int assoc_genes, int input_genes_num, int all_genes)
 {
@@ -240,8 +253,8 @@ static void load_input(FILE *inp)
 	char buf[4096];
 	size_t *hash=(size_t*)buf;
 	char *gene=buf+sizeof(size_t);
-	gene[4095]=0;
-	while (fscanf(inp,"%4095s",gene)==1)
+	gene[sizeof(buf)-sizeof(size_t)-1]=0;
+	while (fscanf(inp,"%4087s",gene)==1)
 	{
 		//*hash=StrHash::realhash(gene);
 		//auto i=gene_names.find(gene);
@@ -473,10 +486,28 @@ int main(int argc, const char *argv[])
 		term_preprocess(terms+i);
 	}
 
+	{
+		std::vector<int> tested;
+		for (int i=0;i<nterms;i++)
+		{
+			if (terms[i].nparents>0 && terms[i].intersect.size()>0) { tested.push_back(i); }
+		}
+		std::sort(tested.begin(),tested.end(),[] (int a, int b) -> bool { return terms[a].pval<terms[b].pval; });
+		fdr.assign(nterms,1);
+		const float_type m=tested.size();
+		float_type running=1;
+		for (int r=(int)tested.size()-1;r>=0;r--)
+		{
+			const float_type q=terms[tested[r]].pval*m/(r+1);
+			if (q<running) { running=q; }
+			fdr[tested[r]]=running;
+		}
+	}
+
 	/* generate the output monstrosity */
 	for (int i=0;i<nterms;i++)
 	{
-		outlen+=terms[i].intersect_len+terms[i].genes_len+terms[i].prerender_len;
+		outlen+=terms[i].intersect_len+terms[i].genes_len+terms[i].prerender_len+64;
 	}
 	outbuf=(char*)malloc(outlen*10);
 	if (!outbuf)
@@ -538,7 +569,21 @@ int main(int argc, const char *argv[])
 		print_buf(terms[i].genebuf+terms[i].intersect_len,terms[i].genes_len);
 		print_flush();
 	}
+	print_char('}');
 
+	print_buf(",\"fdr\":{",8);
+	first=true;
+	for (int i=0;i<nterms;i++)
+	{
+		if (!terms[i].flags.dumped) { continue; }
+		if (!first) { print_char(','); }
+		first=false;
+		print_char('"');
+		print_buf(terms[i].id.str,strlen_bin(terms[i].id.str));
+		print_buf("\":",2);
+		outcursor+=double_to_string(outbuf+outcursor,fdr[i]);
+		print_flush();
+	}
 	print_char('}');
 	print_char('}');
 #ifdef DEBUG

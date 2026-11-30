@@ -21,9 +21,10 @@ common/            shared, bundled into every lambda zip
   cache.py         LruCache — byte-bounded, thread-safe in-memory cache
   resolwe.py       minimal public Resolwe REST read client
 find-similar/      gene similarity over precomputed expression matrices
-  handler.py core.py build_matrix.py build_resolwe.py local_server.py
+  handler.py core.py build_matrix.py build_resolwe.py local_server.py test_core.py
   matrices/        local .npz cache (gitignored; lives in S3 in prod)
-go/                GO enrichment (stub — fill in compute_enrichment)
+go/                GO enrichment with the gotea engine
+  handler.py gotea/ (C++ processor, compiled by compile.sh) build_objs.py test_processor.py
 cell-de/           differential expression of user-selected single cells vs a reference
   handler.py core.py build_cellwise.py local_server.py test_core.py
   matrices/        local <strain>.npz cell-wise counts (gitignored; S3 in prod)
@@ -95,6 +96,33 @@ cd aws
 ./teardown.sh find-similar --delete-bucket
 ```
 Removing a service's CloudFront route/origin is manual (shared distribution).
+
+## find-similar
+
+Ranks genes by the distance between replicate-averaged time profiles:
+`euclidean`, `pearson` (1 - Pearson r) or `spearman` (1 - Spearman rho, the
+default). Request `{"time_series": <id>, "gene": "DDB_G...", "distance": "spearman"}`.
+
+## GO enrichment
+
+`go` runs the gotea processor on precomputed ontology and annotation objects
+(`build_objs.py`). For each term with at least one query gene it reports the
+upper-tail hypergeometric probability P(X >= k), where k is the number of
+query genes annotated to the term and the background is every annotated gene,
+the enrichment score (observed / expected fraction) and, in a top-level `fdr`
+map, the Benjamini-Hochberg adjusted probability over all terms with at least
+one query gene. `pval_threshold` (default 0.1) filters on the unadjusted
+probability. `test_processor.py` compiles the processor and checks both values
+against exact calculations.
+
+## Tests
+
+```bash
+for s in cell-de find-similar go; do (cd $s && python -m pytest -q); done
+```
+
+`.github/workflows/test.yml` runs them on every push and pull request; the
+deploy workflow runs a service's tests again before deploying it.
 
 ## Local development (cell-de)
 
