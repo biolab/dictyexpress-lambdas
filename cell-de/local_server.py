@@ -95,6 +95,7 @@ class CellDeHandler(BaseHTTPRequestHandler):
                 self.store.get(strain),
                 [int(c) for c in body["cells"]],
                 None if reference is None else [int(c) for c in reference],
+                block=body.get("block"),
                 min_log2_fold_change=min_log2_fold_change,
             )
             elapsed = perf_counter() - started
