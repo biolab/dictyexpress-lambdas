@@ -39,8 +39,10 @@ d and by the t statistic agree exactly: t is d scaled by a constant.
 
 The reference defaults to all other cells of the strain. Then only the smaller
 of the two groups is summed and the other is the precomputed totals minus it. A
-reference that, with the selection, covers whole time points (the app's "same time
-points") is likewise the time point totals minus the selection.
+reference that, with the selection, covers whole time points is likewise the time
+point totals minus the selection.
+
+block="time" compares cells within each time point, weighted as scran's scoreMarkers.
 """
 
 from __future__ import annotations
@@ -61,6 +63,9 @@ TARGET_SUM = 1e4
 STRAIN_PATTERN = re.compile(r"^[A-Za-z0-9_.+-]{1,64}$")
 # Fewer cells than this in either group gives no usable variance estimate.
 MIN_GROUP_CELLS = 3
+# Cells per group a time point needs, as in scran.
+MIN_BLOCK_CELLS = 2
+BLOCKS = (None, "time")
 # Cells summed per batch; bounds the per-request temporaries to a few hundred MB.
 BATCH_CELLS = 4096
 # Pseudocount for the fold change of means, as in scanpy's rank_genes_groups.
@@ -244,6 +249,7 @@ def replicate_test(
     reference: np.ndarray | None,
     times: np.ndarray | None = None,
     *,
+    by_time: bool = False,
     min_log2_fold_change: float = DEFAULT_MIN_LOG2_FOLD_CHANGE,
 ) -> dict[str, object]:
     """Pseudobulk test across biological replicates.
@@ -258,6 +264,8 @@ def replicate_test(
 
     `times`, when given, are the whole time points selected + reference cover; the
     reference pseudobulks are then their precomputed totals minus the selection.
+
+    `by_time` compares within time points and averages them per replicate.
     """
     min_log2_fold_change = validate_min_log2_fold_change(min_log2_fold_change)
     metadata = {"method": "limma-treat", "min_log2_fold_change": min_log2_fold_change}
@@ -266,48 +274,76 @@ def replicate_test(
         return {**metadata, "status": "This strain has no replicate labels."}
     codes = cellwise["replicate_codes"]
     names = cellwise["replicate_names"]
-    replicate_sizes = np.bincount(codes[codes >= 0], minlength=len(names))
+    labelled = codes >= 0
+    if by_time:
+        time_codes = cellwise["time_codes"]
+        time_names = cellwise["time_names"]
+        sizes = np.zeros((len(time_names), len(names)), dtype=np.int64)
+        np.add.at(sizes, (time_codes[labelled], codes[labelled]), 1)
+        strata = [int(t) for t in np.unique(time_codes[selected])]
+    else:
+        sizes = np.bincount(codes[labelled], minlength=len(names))[None, :]
+        strata = [None]
 
-    replicates, selected_counts, reference_counts = [], [], []
-    for code, name in enumerate(names):
-        sel_cells = selected[codes[selected] == code]
-        if reference is None:
-            n_ref = int(replicate_sizes[code]) - len(sel_cells)
-        else:
-            ref_cells = reference[codes[reference] == code]
-            n_ref = len(ref_cells)
-        replicates.append({"name": str(name), "n_selected": len(sel_cells), "n_reference": n_ref})
-        if len(sel_cells) < MIN_REPLICATE_CELLS or n_ref < MIN_REPLICATE_CELLS:
-            replicates[-1]["used"] = False
-            continue
-        replicates[-1]["used"] = True
-        sel_sum = pseudobulk_counts(cellwise, sel_cells)
-        if reference is None:
-            ref_sum = cellwise["replicate_counts"][code] - sel_sum
-        elif times is not None:
-            ref_sum = cellwise["time_replicate_counts"][times, code].sum(axis=0) - sel_sum
-        else:
-            ref_sum = pseudobulk_counts(cellwise, ref_cells)
-        selected_counts.append(sel_sum)
-        reference_counts.append(ref_sum)
+    replicates = [
+        {"name": str(name), "n_selected": 0, "n_reference": 0, "used": False} for name in names
+    ]
+    # Per replicate: (selected, reference, weight) per time point.
+    pairs: list[list[tuple[np.ndarray, np.ndarray, float]]] = [[] for _ in names]
+    for t in strata:
+        sel_t = selected if t is None else selected[time_codes[selected] == t]
+        ref_t = None
+        if reference is not None:
+            ref_t = reference if t is None else reference[time_codes[reference] == t]
+        whole_t = t is not None and (
+            ref_t is None or len(ref_t) + len(sel_t) == int(np.sum(time_codes == t))
+        )
+        for code in range(len(names)):
+            sel_cells = sel_t[codes[sel_t] == code]
+            if ref_t is None:
+                n_ref = int(sizes[0 if t is None else t, code]) - len(sel_cells)
+            else:
+                ref_cells = ref_t[codes[ref_t] == code]
+                n_ref = len(ref_cells)
+            entry = replicates[code]
+            entry["n_selected"] += len(sel_cells)
+            entry["n_reference"] += n_ref
+            if len(sel_cells) < MIN_REPLICATE_CELLS or n_ref < MIN_REPLICATE_CELLS:
+                continue
+            sel_sum = pseudobulk_counts(cellwise, sel_cells)
+            if t is None and ref_t is None:
+                ref_sum = cellwise["replicate_counts"][code] - sel_sum
+            elif t is None and times is not None:
+                ref_sum = cellwise["time_replicate_counts"][times, code].sum(axis=0) - sel_sum
+            elif whole_t:
+                ref_sum = cellwise["time_replicate_counts"][t, code] - sel_sum
+            else:
+                ref_sum = pseudobulk_counts(cellwise, ref_cells)
+            pairs[code].append((sel_sum, ref_sum, float(len(sel_cells) * n_ref)))
+            if by_time:
+                entry.setdefault("time_points", []).append(str(time_names[t]))
+    for entry, replicate_pairs in zip(replicates, pairs):
+        entry["used"] = bool(replicate_pairs)
 
-    k = len(selected_counts)
+    used_pairs = [replicate_pairs for replicate_pairs in pairs if replicate_pairs]
+    k = len(used_pairs)
     if k < MIN_REPLICATES:
+        unit = "replicates" if not by_time else "replicates (within a time point)"
         return {
             **metadata,
-            "status": f"Fewer than {MIN_REPLICATES} replicates have at least "
+            "status": f"Fewer than {MIN_REPLICATES} {unit} have at least "
             f"{MIN_REPLICATE_CELLS} selected and {MIN_REPLICATE_CELLS} reference cells.",
             "replicates": replicates,
         }
 
-    selected_counts = np.array(selected_counts)
-    reference_counts = np.array(reference_counts)
-    samples = np.vstack([selected_counts, reference_counts])  # (2k, genes)
+    flat = [pair for replicate_pairs in used_pairs for pair in replicate_pairs]
+    n_pairs = len(flat)
+    samples = np.vstack([pair[0] for pair in flat] + [pair[1] for pair in flat])
     libraries = samples.sum(axis=1, keepdims=True)
     log_cpm = np.log2((samples + 0.5) / (libraries + 1.0) * 1e6)
-    # Keep genes expressed in at least k of the 2k samples (edgeR filterByExpr).
+    # edgeR filterByExpr.
     cpm_cutoff = MIN_PSEUDOBULK_COUNT / np.median(libraries) * 1e6
-    expressed = (samples / libraries * 1e6 >= cpm_cutoff).sum(axis=0) >= k
+    expressed = (samples / libraries * 1e6 >= cpm_cutoff).sum(axis=0) >= n_pairs
     kept = np.flatnonzero(expressed)
     if not len(kept):
         return {
@@ -317,7 +353,14 @@ def replicate_test(
             "n_genes_tested": 0,
         }
 
-    differences = (log_cpm[:k] - log_cpm[k:])[:, kept]
+    pair_differences = (log_cpm[:n_pairs] - log_cpm[n_pairs:])[:, kept]
+    differences = np.empty((k, len(kept)))
+    start = 0
+    for row, replicate_pairs in enumerate(used_pairs):
+        weights = np.array([pair[2] for pair in replicate_pairs])
+        block = pair_differences[start : start + len(replicate_pairs)]
+        differences[row] = weights @ block / weights.sum()
+        start += len(replicate_pairs)
     mean_difference = differences.mean(axis=0)
     df = k - 1
     variances = differences.var(axis=0, ddof=1)
@@ -380,115 +423,215 @@ def benjamini_hochberg(pvalues: np.ndarray) -> np.ndarray:
     return result
 
 
+def _group_vs_reference(
+    cellwise: Cellwise, selected: np.ndarray, ref_cells: np.ndarray | None
+) -> tuple[dict[str, np.ndarray | int], np.ndarray | None]:
+    """Sums of the selected cells and of the reference (all other cells when None)."""
+    n_cells = len(cellwise["indptr"]) - 1
+    n_selected = len(selected)
+    times = None
+    if ref_cells is None:
+        n_ref = n_cells - n_selected
+        # Sum whichever group is smaller and derive the other from the totals.
+        if n_selected <= n_ref:
+            sel = group_sums(cellwise, selected)
+            ref = _difference(_totals(cellwise), sel)
+        else:
+            rest = np.setdiff1d(np.arange(n_cells), selected, assume_unique=True)
+            ref = group_sums(cellwise, rest)
+            sel = _difference(_totals(cellwise), ref)
+    else:
+        n_ref = len(ref_cells)
+        sel = group_sums(cellwise, selected)
+        times = whole_time_points(cellwise, np.union1d(ref_cells, selected))
+        if times is not None:
+            ref = _difference(_totals(cellwise, times), sel)
+        else:
+            ref = group_sums(cellwise, ref_cells)
+    return _block(n_selected, sel, n_ref, ref), times
+
+
+def _totals(cellwise: Cellwise, times: np.ndarray | int | None = None) -> tuple[np.ndarray, ...]:
+    if times is None:
+        return cellwise["gene_sum"], cellwise["gene_sumsq"], cellwise["gene_nnz"]
+    return tuple(
+        np.atleast_2d(cellwise[key][times]).sum(axis=0)
+        for key in ("time_gene_sum", "time_gene_sumsq", "time_gene_nnz")
+    )
+
+
+def _difference(total: tuple[np.ndarray, ...], part: tuple[np.ndarray, ...]):
+    return tuple(a - b for a, b in zip(total, part))
+
+
+def _block(n_sel: int, sel: tuple, n_ref: int, ref: tuple) -> dict[str, np.ndarray | int]:
+    return {"n_selected": n_sel, "n_reference": n_ref, "selected": sel, "reference": ref}
+
+
+def _time_blocks(
+    cellwise: Cellwise, selected: np.ndarray, ref_cells: np.ndarray | None
+) -> tuple[list[dict[str, np.ndarray | int]], list[dict[str, object]]]:
+    """One block per time point of the selection: its selected vs its reference cells."""
+    if "time_codes" not in cellwise:
+        raise ValueError("This strain has no time point totals to compare within.")
+    codes = cellwise["time_codes"]
+    names = cellwise["time_names"]
+    sizes = np.bincount(codes, minlength=len(names))
+    blocks, report = [], []
+    for t in np.unique(codes[selected]):
+        sel_t = selected[codes[selected] == t]
+        ref_t = None if ref_cells is None else ref_cells[codes[ref_cells] == t]
+        n_ref = int(sizes[t]) - len(sel_t) if ref_t is None else len(ref_t)
+        used = len(sel_t) >= MIN_BLOCK_CELLS and n_ref >= MIN_BLOCK_CELLS
+        report.append(
+            {"name": str(names[t]), "n_selected": len(sel_t), "n_reference": n_ref, "used": used}
+        )
+        if not used:
+            continue
+        sel = group_sums(cellwise, sel_t)
+        if n_ref + len(sel_t) == sizes[t]:
+            ref = _difference(_totals(cellwise, int(t)), sel)
+        else:
+            ref = group_sums(cellwise, ref_t)
+        blocks.append(_block(len(sel_t), sel, n_ref, ref))
+    if not blocks:
+        raise ValueError(
+            f"No time point has at least {MIN_BLOCK_CELLS} selected and "
+            f"{MIN_BLOCK_CELLS} reference cells."
+        )
+    return blocks, report
+
+
+def _combine(blocks: list[dict[str, np.ndarray | int]]) -> dict[str, np.ndarray]:
+    """Statistics over blocks, weighted by n_selected * n_reference as in scran."""
+    weights = np.array([b["n_selected"] * b["n_reference"] for b in blocks], dtype=np.float64)
+    weights /= weights.sum()
+    n_genes = len(blocks[0]["selected"][0])
+    mean_sel, mean_ref = np.zeros(n_genes), np.zeros(n_genes)
+    pct_sel, pct_ref = np.zeros(n_genes), np.zeros(n_genes)
+    cohens_d = np.zeros(n_genes)
+    se2 = np.zeros(n_genes)
+    df_denominator = np.zeros(n_genes)
+    for w, b in zip(weights, blocks):
+        n_sel, n_ref = b["n_selected"], b["n_reference"]
+        (s_sum, s_sq, s_nnz), (r_sum, r_sq, r_nnz) = b["selected"], b["reference"]
+        m_sel, v_sel = _mean_var(s_sum, s_sq, n_sel)
+        m_ref, v_ref = _mean_var(r_sum, r_sq, n_ref)
+        mean_sel += w * m_sel
+        mean_ref += w * m_ref
+        pct_sel += w * s_nnz / n_sel
+        pct_ref += w * r_nnz / n_ref
+        # Cohen's d with the standard deviation averaged over the two groups, as in
+        # scran's scoreMarkers (OSCA), so a small selection doesn't dominate it.
+        pooled_sd = np.sqrt((v_sel + v_ref) / 2.0)
+        has_sd = pooled_sd > 0
+        cohens_d[has_sd] += w * (m_sel - m_ref)[has_sd] / pooled_sd[has_sd]
+        # t-test_overestim_var: the reference counts as having n_sel cells.
+        parts = (w * w * v_sel / n_sel, w * w * v_ref / n_sel)
+        se2 += parts[0] + parts[1]
+        df_denominator += (parts[0] ** 2 + parts[1] ** 2) / (n_sel - 1)
+
+    testable = se2 > 0
+    t_stat = np.zeros(n_genes)
+    t_stat[testable] = (mean_sel - mean_ref)[testable] / np.sqrt(se2[testable])
+    df = np.ones(n_genes)
+    df[testable] = se2[testable] ** 2 / df_denominator[testable]
+    return {
+        "mean_selected": mean_sel,
+        "mean_reference": mean_ref,
+        "pct_selected": pct_sel,
+        "pct_reference": pct_ref,
+        "cohens_d": cohens_d,
+        "t": t_stat,
+        "df": df,
+        "testable": testable,
+    }
+
+
 def compare_cells(
     cellwise: Cellwise,
     cells: Iterable[int],
     reference: Iterable[int] | None = None,
     *,
+    block: str | None = None,
     min_log2_fold_change: float = DEFAULT_MIN_LOG2_FOLD_CHANGE,
 ) -> dict[str, np.ndarray | int]:
     """Test every gene: selected cells vs reference cells (default: all others).
 
     Selected cells are dropped from an explicit reference, so a caller can pass
     e.g. all cells of the same time points without excluding the selection.
+    block="time" compares cells within each time point.
     """
     min_log2_fold_change = validate_min_log2_fold_change(min_log2_fold_change)
+    if block not in BLOCKS:
+        raise ValueError(f"'block' must be one of {sorted(b for b in BLOCKS if b)} or omitted.")
     n_cells = len(cellwise["indptr"]) - 1
     selected = parse_cells(cells, n_cells)
-    n_selected = len(selected)
-    _check_group_size(n_selected, "selected")
-
-    ref_cells = times = None
-    if reference is None:
-        n_ref = n_cells - n_selected
-        _check_group_size(n_ref, "reference")
-        # Sum whichever group is smaller and derive the other from the totals.
-        if n_selected <= n_ref:
-            sel_sum, sel_sq, sel_nnz = group_sums(cellwise, selected)
-            ref_sum = cellwise["gene_sum"] - sel_sum
-            ref_sq = cellwise["gene_sumsq"] - sel_sq
-            ref_nnz = cellwise["gene_nnz"] - sel_nnz
-        else:
-            rest = np.setdiff1d(np.arange(n_cells), selected, assume_unique=True)
-            ref_sum, ref_sq, ref_nnz = group_sums(cellwise, rest)
-            sel_sum = cellwise["gene_sum"] - ref_sum
-            sel_sq = cellwise["gene_sumsq"] - ref_sq
-            sel_nnz = cellwise["gene_nnz"] - ref_nnz
-    else:
+    _check_group_size(len(selected), "selected")
+    ref_cells = None
+    if reference is not None:
         ref_cells = np.setdiff1d(
             parse_cells(reference, n_cells, "Reference cell"), selected, assume_unique=True
         )
-        n_ref = len(ref_cells)
-        _check_group_size(n_ref, "reference")
-        sel_sum, sel_sq, sel_nnz = group_sums(cellwise, selected)
-        times = whole_time_points(cellwise, np.union1d(ref_cells, selected))
-        if times is not None:
-            ref_sum = cellwise["time_gene_sum"][times].sum(axis=0) - sel_sum
-            ref_sq = cellwise["time_gene_sumsq"][times].sum(axis=0) - sel_sq
-            ref_nnz = cellwise["time_gene_nnz"][times].sum(axis=0) - sel_nnz
-        else:
-            ref_sum, ref_sq, ref_nnz = group_sums(cellwise, ref_cells)
+        _check_group_size(len(ref_cells), "reference")
+
+    block_report = None
+    if block == "time":
+        blocks, block_report = _time_blocks(cellwise, selected, ref_cells)
+        times = None
+    else:
+        if ref_cells is None:
+            _check_group_size(len(cellwise["indptr"]) - 1 - len(selected), "reference")
+        pooled, times = _group_vs_reference(cellwise, selected, ref_cells)
+        blocks = [pooled]
+    stats_ = _combine(blocks)
 
     replicates = replicate_test(
-        cellwise, selected, ref_cells, times, min_log2_fold_change=min_log2_fold_change
+        cellwise,
+        selected,
+        ref_cells,
+        times,
+        by_time=block == "time",
+        min_log2_fold_change=min_log2_fold_change,
     )
 
-    mean_sel, var_sel = _mean_var(sel_sum, sel_sq, n_selected)
-    mean_ref, var_ref = _mean_var(ref_sum, ref_sq, n_ref)
-
-    # t-test_overestim_var: the reference counts as having n_selected cells.
-    se_sel = var_sel / n_selected
-    se_ref = var_ref / n_selected
-    se2 = se_sel + se_ref
-    testable = se2 > 0
-
-    t_stat = np.zeros_like(se2)
-    t_stat[testable] = (mean_sel - mean_ref)[testable] / np.sqrt(se2[testable])
-    # Welch-Satterthwaite degrees of freedom.
-    df = np.ones_like(se2)
-    df[testable] = se2[testable] ** 2 / (
-        (se_sel[testable] ** 2 + se_ref[testable] ** 2) / (n_selected - 1)
-    )
-
+    testable = stats_["testable"]
     # Two-sided p in log space: with thousands of cells p is often far below 1e-308,
     # so `pvalue` underflows to 0 but `neg_log10_pvalue` stays exact.
-    log_p = np.zeros_like(se2)
+    log_p = np.zeros_like(stats_["t"])
     log_p[testable] = np.minimum(
-        np.log(2.0) + log_t_sf(np.abs(t_stat[testable]), df[testable]), 0.0
+        np.log(2.0) + log_t_sf(np.abs(stats_["t"][testable]), stats_["df"][testable]), 0.0
     )
     pvalue = np.exp(log_p)
-
-    # Cohen's d with the standard deviation averaged over the two groups, as in
-    # scran's scoreMarkers (OSCA), so a small selection doesn't dominate it.
-    pooled_sd = np.sqrt((var_sel + var_ref) / 2.0)
-    cohens_d = np.zeros_like(pooled_sd)
-    has_sd = pooled_sd > 0
-    cohens_d[has_sd] = (mean_sel - mean_ref)[has_sd] / pooled_sd[has_sd]
-
     neg_log10_pvalue = -log_p / np.log(10.0)
 
+    mean_sel, mean_ref = stats_["mean_selected"], stats_["mean_reference"]
     log2_fold_change = np.log2(
         (np.expm1(mean_sel) + FOLD_CHANGE_EPS) / (np.expm1(mean_ref) + FOLD_CHANGE_EPS)
     )
 
-    return {
-        "n_selected": n_selected,
-        "n_reference": n_ref,
+    result = {
+        "n_selected": sum(b["n_selected"] for b in blocks),
+        "n_reference": sum(b["n_reference"] for b in blocks),
         "genes": cellwise["genes"],
         "symbols": cellwise["symbols"],
         "log2_fold_change": log2_fold_change,
-        "cohens_d": cohens_d,
-        "t": t_stat,
+        "cohens_d": stats_["cohens_d"],
+        "t": stats_["t"],
         "pvalue": pvalue,
         "neg_log10_pvalue": neg_log10_pvalue,
         "fdr": benjamini_hochberg(pvalue),
         "neg_log10_fdr": benjamini_hochberg_log10(neg_log10_pvalue),
         "mean_selected": mean_sel,
         "mean_reference": mean_ref,
-        "pct_selected": sel_nnz / n_selected,
-        "pct_reference": ref_nnz / n_ref,
+        "pct_selected": stats_["pct_selected"],
+        "pct_reference": stats_["pct_reference"],
         "replicate_test": replicates,
     }
+    if block_report is not None:
+        result["block"] = block
+        result["blocks"] = block_report
+    return result
 
 
 def _rounded(values: np.ndarray) -> list[float]:
@@ -501,13 +644,16 @@ def result_to_json(result: dict[str, np.ndarray | int]) -> dict[str, object]:
     """Columnar JSON body: one list per field, aligned by gene."""
     body: dict[str, object] = {
         "test": "t-test_overestim_var",
+        "block": result.get("block"),
         "n_selected": int(result["n_selected"]),
         "n_reference": int(result["n_reference"]),
         "genes": [str(gene) for gene in result["genes"]],
         "symbols": [str(symbol) for symbol in result["symbols"]],
     }
+    if "blocks" in result:
+        body["blocks"] = result["blocks"]
     for key, values in result.items():
-        if key not in body and key != "replicate_test":
+        if key not in body and key not in ("replicate_test", "block"):
             body[key] = _rounded(np.asarray(values))
 
     # Replicate test: arrays with null for genes it didn't test; absent if it didn't run.

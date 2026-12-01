@@ -498,3 +498,177 @@ def test_replicate_test_reports_when_no_genes_pass_filter():
     result = compare_cells(cellwise, list(range(10)) + list(range(20, 30)))
     assert result["replicate_test"]["n_genes_tested"] == 0
     assert result["replicate_test"]["status"] == "No genes pass the pseudobulk expression filter."
+
+
+# Within-time comparisons (block="time").
+
+
+def _with_times(counts: np.ndarray, times: list[str], replicates=None):
+    genes = np.array([f"DDB_G{i:07d}" for i in range(counts.shape[1])])
+    cellwise = cellwise_from_csr(sparse.csr_matrix(counts), genes, genes, replicates)
+    return {**cellwise, **time_totals(cellwise, times)}
+
+
+@pytest.fixture(scope="module")
+def confounded():
+    """Gene 0 depends only on time; the groups differ only in time mix."""
+    n_genes = 10
+    times = ["early"] * 200 + ["late"] * 200
+    counts = np.full((400, n_genes), 5.0)
+    counts[:200, 0] = 1
+    counts[200:, 0] = 20
+    selected = np.r_[0:10, 200:110 + 200]  # 10 early, 110 late
+    reference = np.setdiff1d(np.r_[0:200, 200:300], selected)  # ~equal early and late
+    return _with_times(counts, times), selected, reference
+
+
+def test_within_time_removes_a_time_effect(confounded):
+    cellwise, selected, reference = confounded
+    pooled = compare_cells(cellwise, selected, reference)
+    within = compare_cells(cellwise, selected, reference, block="time")
+
+    assert pooled["cohens_d"][0] > 0.5
+    assert pooled["log2_fold_change"][0] > 0.5
+    assert within["cohens_d"][0] == 0
+    assert within["log2_fold_change"][0] == pytest.approx(0, abs=1e-12)
+    assert within["neg_log10_pvalue"][0] == 0
+    assert within["pct_selected"][0] == pytest.approx(within["pct_reference"][0])
+
+
+def test_within_time_matches_scran_blocked_cohens_d():
+    reference = json.loads((Path(__file__).parent / "fixtures/scran_reference.json").read_text())
+    counts = np.array(reference["counts"], dtype=np.float64)
+    genes = np.array([f"DDB_G{i:07d}" for i in range(counts.shape[1])])
+    cellwise = cellwise_from_csr(sparse.csr_matrix(counts), genes, genes)
+    # Exact size factors; the artifact's are float32.
+    cellwise["size_factors"] = TARGET_SUM / counts.sum(axis=1)
+    cellwise = {**cellwise, **time_totals(cellwise, reference["time"])}
+    selected = np.array(reference["selected"])
+
+    result = compare_cells(cellwise, selected, block="time")
+    np.testing.assert_allclose(result["cohens_d"], reference["cohens_d"], rtol=1e-12, atol=1e-13)
+    used = {b["name"]: b["used"] for b in result["blocks"]}
+    assert used == {"t0": True, "t1": True, "t2": True, "t3": False}
+
+
+def _time_labels(n_cells: int) -> list[str]:
+    return [("t0", "t1", "t2")[cell % 3] for cell in range(n_cells)]
+
+
+def test_one_time_point_equals_the_pooled_comparison(replicated):
+    cellwise, marker_cells = replicated
+    times = _time_labels(1200)
+    with_times = {**cellwise, **time_totals(cellwise, times)}
+    selected = marker_cells[np.array(times)[marker_cells] == "t1"]
+    same_time = [cell for cell in range(1200) if times[cell] == "t1"]
+
+    pooled = compare_cells(with_times, selected, same_time)
+    within = compare_cells(with_times, selected, block="time")
+    for key in ("cohens_d", "log2_fold_change", "neg_log10_pvalue", "pct_selected",
+                "pct_reference", "mean_selected", "mean_reference"):
+        np.testing.assert_allclose(within[key], pooled[key], rtol=1e-12, atol=1e-12)
+    for key in ("pvalue", "log2_fold_change"):
+        np.testing.assert_allclose(
+            within["replicate_test"][key], pooled["replicate_test"][key], rtol=1e-12
+        )
+    assert within["n_reference"] == pooled["n_reference"]
+
+
+def test_within_time_uses_totals_or_cells_alike(replicated):
+    cellwise, marker_cells = replicated
+    times = _time_labels(1200)
+    with_times = {**cellwise, **time_totals(cellwise, times)}
+    whole = list(range(1200))
+    partial = whole[::2]
+    for reference in (None, whole, partial):
+        result = compare_cells(with_times, marker_cells, reference, block="time")
+        expected_d = []
+        weights = []
+        for t in ("t0", "t1", "t2"):
+            in_t = np.array(times) == t
+            sel = marker_cells[in_t[marker_cells]]
+            ref_pool = np.arange(1200) if reference is None else np.array(reference)
+            ref = np.setdiff1d(ref_pool[in_t[ref_pool]], sel)
+            one = compare_cells(cellwise, sel, ref)
+            expected_d.append(one["cohens_d"])
+            weights.append(len(sel) * len(ref))
+        expected = np.average(expected_d, axis=0, weights=weights)
+        np.testing.assert_allclose(result["cohens_d"], expected, rtol=1e-9, atol=1e-12)
+
+
+def test_within_time_replicate_test_removes_a_time_effect():
+    # Gene 0 changes only with time.
+    rng = np.random.default_rng(11)
+    times, replicates, rows = [], [], []
+    for replicate in ("a", "b", "c"):
+        for t, level in (("early", 2.0), ("late", 12.0)):
+            block = rng.poisson(3.0, size=(150, 40)).astype(np.float64)
+            block[:, 0] = rng.poisson(level, size=150)
+            rows.append(block)
+            times += [t] * 150
+            replicates += [replicate] * 150
+    cellwise = _with_times(np.vstack(rows), times, replicates)
+    labels = np.array(times)
+    # Selection: 20 early and 100 late cells per replicate.
+    selected = np.concatenate([
+        np.flatnonzero((labels == t) & (np.array(replicates) == r))[:n]
+        for r in ("a", "b", "c") for t, n in (("early", 20), ("late", 100))
+    ])
+
+    pooled = compare_cells(cellwise, selected, list(range(len(labels))), min_log2_fold_change=0)
+    within = compare_cells(cellwise, selected, block="time", min_log2_fold_change=0)
+    pooled_test, within_test = pooled["replicate_test"], within["replicate_test"]
+
+    assert pooled_test["log2_fold_change"][0] > 0.5
+    assert pooled_test["fdr"][0] < 0.05
+    assert abs(within_test["log2_fold_change"][0]) < 0.2
+    assert within_test["fdr"][0] > 0.05
+    assert [r["time_points"] for r in within_test["replicates"]] == [["early", "late"]] * 3
+
+
+def test_within_time_drops_sparse_time_points_and_reports_them(replicated):
+    cellwise, _ = replicated
+    times = _time_labels(1200)
+    with_times = {**cellwise, **time_totals(cellwise, times)}
+    t0 = [c for c in range(1200) if times[c] == "t0"]
+    t1 = [c for c in range(1200) if times[c] == "t1"]
+    result = compare_cells(with_times, t0[:20] + t1[:1], block="time")
+
+    assert result["blocks"] == [
+        {"name": "t0", "n_selected": 20, "n_reference": 380, "used": True},
+        {"name": "t1", "n_selected": 1, "n_reference": 399, "used": False},
+    ]
+    assert result["n_selected"] == 20
+    with pytest.raises(ValueError, match="No time point"):
+        t2 = [c for c in range(1200) if times[c] == "t2"]
+        compare_cells(with_times, t0[:1] + t1[:1] + t2[:1], block="time")
+
+
+def test_within_time_needs_time_points_and_a_known_block(dataset, replicated):
+    cellwise, _ = dataset
+    with pytest.raises(ValueError, match="no time point totals"):
+        compare_cells(cellwise, list(range(60)), block="time")
+    cellwise, marker_cells = replicated
+    with_times = {**cellwise, **time_totals(cellwise, _time_labels(1200))}
+    with pytest.raises(ValueError, match="'block'"):
+        compare_cells(with_times, marker_cells, block="replicate")
+
+
+def test_within_time_serializes_its_blocks(replicated):
+    cellwise, marker_cells = replicated
+    with_times = {**cellwise, **time_totals(cellwise, _time_labels(1200))}
+    body = json.loads(json.dumps(result_to_json(compare_cells(with_times, marker_cells, block="time"))))
+    assert body["block"] == "time"
+    assert [b["name"] for b in body["blocks"]] == ["t0", "t1", "t2"]
+    pooled = result_to_json(compare_cells(with_times, marker_cells))
+    assert pooled["block"] is None and "blocks" not in pooled
+
+
+def test_endpoints_accept_and_validate_block(request_endpoint, replicated, monkeypatch):
+    post, body = request_endpoint
+    status, result = post({**body, "block": "nonsense"})
+    assert status == 400
+    assert "'block'" in result["error"]
+    status, result = post(body)
+    assert status == 200
+    assert result["block"] is None

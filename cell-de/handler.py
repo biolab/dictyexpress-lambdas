@@ -1,7 +1,8 @@
 """AWS Lambda handler: differential expression of selected cells vs a reference.
 
 Request:  {"strain": "AX4", "cells": [...], "reference": [...]}  (reference optional;
-          omitted = all other cells of the strain); optional min_log2_fold_change (default 1)
+          omitted = all other cells of the strain); optional min_log2_fold_change (default 1);
+          optional "block": "time" compares cells within each time point (omitted = pooled)
 """
 
 from __future__ import annotations
@@ -154,10 +155,15 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
         print(
             f"REQ strain={strain} n_cells={len(cells)} "
-            f"n_reference={'rest' if reference is None else len(reference)}"
+            f"n_reference={'rest' if reference is None else len(reference)} "
+            f"block={body.get('block')}"
         )
         result = compare_cells(
-            load_strain(strain), cells, reference, min_log2_fold_change=min_log2_fold_change
+            load_strain(strain),
+            cells,
+            reference,
+            block=body.get("block"),
+            min_log2_fold_change=min_log2_fold_change,
         )
         body = result_to_json(result)
         body["strain"] = strain
